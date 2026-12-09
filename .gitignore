@@ -1,0 +1,16 @@
+# Build artifacts
+iping
+*.o
+*.d
+build/
+tests/dummy_target
+
+# Packaging artifacts
+pkg/
+src/*.tar.*
+*.pkg.tar.*
+
+# Agent handoff docs (local workflow)
+ROADMAP.md
+DOCS.md
+PROBLEMS.md
