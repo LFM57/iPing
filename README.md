@@ -7,7 +7,8 @@
 - **Genuine kernel-to-task RTT:** Seizes the target without stopping (`PTRACE_SEIZE`), sends `PTRACE_INTERRUPT`, waits for the kernel stop trap, measures monotonic RTT, and detaches immediately (`PTRACE_DETACH`).
 - **Safe by design:** Never sets `PTRACE_O_EXITKILL` (if `iping` exits unexpectedly, the target survives and auto-detaches cleanly). Preserves any real signals arriving at the tracee before `PTRACE_EVENT_STOP` by forwarding them on detach.
 - **No hangs on `D`-state tasks:** Blocks `SIGCHLD` and uses `sigtimedwait()` + `waitpid(..., WNOHANG | __WALL)` for accurate `-W` timeouts without busy-waiting. Tracks `pending_detach` per TID so uninterruptible tasks are reaped and detached once they wake up instead of re-seized.
-- **Multi-threaded batch mode (`-a`):** Re-scans `/proc/<pid>/task/` every round, handles dynamically spawned and short-lived threads gracefully, renders a live in-place terminal table with per-thread sparklines on a TTY (or clean aligned round blocks when piped / with `-S`), and prints full `MIN/AVG/MAX/MDEV` per-thread statistics on exit.
+- **Unified live terminal table & aligned streaming:** Renders a flicker-free, in-place ANSI terminal table with inline sparklines on a TTY for both single-thread and `-a` multi-thread monitoring (respecting `NO_COLOR`), and automatically falls back to clean aligned streaming output when piped or with `-S`/`--stream`.
+- **Multi-threaded batch mode (`-a`):** Re-scans `/proc/<pid>/task/` every round, handles dynamically spawned and short-lived threads gracefully (lingering exited threads dimmed briefly before hiding), and prints full `MIN/AVG/MAX/MDEV` per-thread statistics on exit.
 - **Accurate online statistics:** Uses Welford's algorithm (`double`, microseconds) for `min/avg/max/mdev` and loss percentage.
 
 ## Building
@@ -57,7 +58,7 @@ Options:
   -i, --interval <sec>  Wait <sec> seconds between rounds (default: 1.0)
   -W, --timeout <sec>   Timeout per ping reply in seconds (default: 1.0)
   -a, --all-threads     Ping every thread (TID) of the target process
-  -S, --stream          Force scrolling output in -a mode (disable live table)
+  -S, --stream          Force scrolling output (disable live table)
   -q, --quiet           Quiet output; print only header and final summary
   -h, --help            Show this help message and exit
   -V, --version         Show version information and exit
