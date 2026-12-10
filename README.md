@@ -7,7 +7,7 @@
 - **Genuine kernel-to-task RTT:** Seizes the target without stopping (`PTRACE_SEIZE`), sends `PTRACE_INTERRUPT`, waits for the kernel stop trap, measures monotonic RTT, and detaches immediately (`PTRACE_DETACH`).
 - **Safe by design:** Never sets `PTRACE_O_EXITKILL` (if `iping` exits unexpectedly, the target survives and auto-detaches cleanly). Preserves any real signals arriving at the tracee before `PTRACE_EVENT_STOP` by forwarding them on detach.
 - **No hangs on `D`-state tasks:** Blocks `SIGCHLD` and uses `sigtimedwait()` + `waitpid(..., WNOHANG | __WALL)` for accurate `-W` timeouts without busy-waiting. Tracks `pending_detach` per TID so uninterruptible tasks are reaped and detached once they wake up instead of re-seized.
-- **Multi-threaded batch mode (`-a`):** Re-scans `/proc/<pid>/task/` every round, handles dynamically spawned and short-lived threads gracefully, and prints both overall and per-thread statistics.
+- **Multi-threaded batch mode (`-a`):** Re-scans `/proc/<pid>/task/` every round, handles dynamically spawned and short-lived threads gracefully, renders a live in-place terminal table with per-thread sparklines on a TTY (or clean aligned round blocks when piped / with `-S`), and prints full `MIN/AVG/MAX/MDEV` per-thread statistics on exit.
 - **Accurate online statistics:** Uses Welford's algorithm (`double`, microseconds) for `min/avg/max/mdev` and loss percentage.
 
 ## Building
@@ -57,6 +57,7 @@ Options:
   -i, --interval <sec>  Wait <sec> seconds between rounds (default: 1.0)
   -W, --timeout <sec>   Timeout per ping reply in seconds (default: 1.0)
   -a, --all-threads     Ping every thread (TID) of the target process
+  -S, --stream          Force scrolling output in -a mode (disable live table)
   -q, --quiet           Quiet output; print only header and final summary
   -h, --help            Show this help message and exit
   -V, --version         Show version information and exit
@@ -76,25 +77,38 @@ Ping all threads of a process by name:
 iping -a -c 5 firefox
 ```
 
-Example output (`-a` mode):
+Example live table (`-a` mode on a TTY; respects `NO_COLOR`, falls back to aligned streaming when piped or with `-S`):
 
 ```text
-IPING dummy_target (pid=4120, all-threads)
-reply from pid=4120 tid=4120 (dummy_target) iping_seq=1 time=15.32 us
-reply from pid=4120 tid=4121 (SleeperThread) iping_seq=1 time=19.84 us
-reply from pid=4120 tid=4122 (BusyLoopThread) iping_seq=1 time=14.11 us
-reply from pid=4120 tid=4123 (EphemeralWorker) iping_seq=1 time=21.05 us
+IPING dummy_target (pid 4120)                                    seq 10/10 · 4 threads · 0.5s
+sent 47  recv 47  loss 0.0% │ min 11.04 us  avg 71.21 us  max 793.29 us  mdev 111.30 us
+─────────────────────────────────────────────────────────────────────────────────────────────
+TID     NAME            STATE          LAST       AVG       MAX      MDEV   LOSS  HISTORY
+─────────────────────────────────────────────────────────────────────────────────────────────
+4120    dummy_target    OK         96.53 us 158.48 us 793.29 us 213.10 us   0.0%  ▁▁▁▁▂▁▂▁█▁
+4121    SleeperThread   OK         79.98 us  54.39 us 112.60 us  23.25 us   0.0%  ▄▄▃▃▅▃█▄▄▆
+4122    BusyWorker      OK         71.32 us  72.92 us 132.65 us  24.36 us   0.0%  ▅▆▅▄▅▄█▄▃▅
+4123    SpawnerThread   OK         43.59 us  31.27 us  89.83 us  21.68 us   0.0%  ▃▂▂▁▄▂█▂▃▄
+4129    ShortLived      EXITED            -  20.19 us  20.19 us   0.00 us   0.0%  ▇
+─────────────────────────────────────────────────────────────────────────────────────────────
+interval 0.05s  timeout 1.00s │ 4 active, 1 exited (6 seen) │ Ctrl+C for summary
+```
 
+Final summary printed on exit:
+
+```text
 --- pid 4120 (dummy_target) iping statistics ---
-12 pings transmitted, 12 received, 0.0% packet loss, time 402ms
-rtt min/avg/max/mdev = 13.80/17.64/24.19/3.12 us
+47 pings transmitted, 47 received, 0.0% packet loss, time 502ms
+rtt min/avg/max/mdev = 11.04/71.21/793.29/111.30 us
 
-Per-thread summary:
-  TID      NAME                 SENT   RECV    LOSS          AVG          MAX
-  4120     dummy_target            3      3    0.0%     15.20 us     17.40 us
-  4121     SleeperThread           3      3    0.0%     19.10 us     24.19 us
-  4122     BusyLoopThread          3      3    0.0%     14.45 us     16.02 us
-  4123     EphemeralWorker         2      2    0.0%     20.30 us     21.05 us
+Per-thread summary (6 threads seen):
+  TID      NAME             SENT  RECV   LOSS       MIN       AVG       MAX      MDEV
+  4120     dummy_target       10    10   0.0%  22.10 us 158.48 us 793.29 us 213.10 us
+  4121     SleeperThread      10    10   0.0%  19.10 us  54.39 us 112.60 us  23.25 us
+  4122     BusyWorker         10    10   0.0%  24.45 us  72.92 us 132.65 us  24.36 us
+  4123     SpawnerThread      10    10   0.0%  15.20 us  31.27 us  89.83 us  21.68 us
+  4128     ShortLived          1     1   0.0%  68.87 us  68.87 us  68.87 us   0.00 us
+  4129     ShortLived          1     1   0.0%  20.19 us  20.19 us  20.19 us   0.00 us
 ```
 
 ### Exit Codes
