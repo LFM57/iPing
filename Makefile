@@ -11,7 +11,7 @@ LDLIBS    := -lm
 
 BUILD_DIR := build
 TARGET    := iping
-SRCS      := src/main.c src/proc.c src/ptrace_ping.c src/stats.c
+SRCS      := src/main.c src/proc.c src/ptrace_ping.c src/stats.c src/ui.c
 OBJS      := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 DEPS      := $(OBJS:.o=.d)
 
