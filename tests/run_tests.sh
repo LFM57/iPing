@@ -90,27 +90,28 @@ set -e
 [[ "$rc" -eq 2 ]] || fail "expected exit 2 for nonexistent PID, got $rc"
 pass "CLI flags, help/version, and invalid argument exit codes"
 
-# 2. Single-PID pinging + statistics output
+# 2. Single-PID pinging + statistics output (piped aligned stream)
 pid1="$(start_target)"
 out="$("$IPING" -c 5 -i 0.05 "$pid1")"
 echo "$out" | grep -q "^IPING dummy_target (pid=$pid1)" || fail "missing header in single-PID mode"
-echo "$out" | grep -q "reply from pid=$pid1 (dummy_target) iping_seq=5 time=" || fail "missing seq=5 reply"
+echo "$out" | grep -q "SEQ  TID .*NAME .*STATE .*LAST .*AVG .*MAX .*MDEV .*LOSS" || fail "missing aligned column header in single-PID mode"
+echo "$out" | grep -qE "^[[:space:]]+5[[:space:]]+$pid1[[:space:]]+dummy_target[[:space:]]+OK" || fail "missing seq=5 aligned row"
 echo "$out" | grep -q "5 pings transmitted, 5 received, 0.0% packet loss" || fail "missing summary counts"
 echo "$out" | grep -q "rtt min/avg/max/mdev =" || fail "missing RTT summary"
-pass "Single-PID pinging and statistics output"
+pass "Single-PID pinging and aligned streaming output"
 
 # 3. Quiet mode (-q)
 out_q="$("$IPING" -q -c 3 -i 0.03 "$pid1")"
 echo "$out_q" | grep -q "^IPING dummy_target (pid=$pid1)" || fail "missing header in quiet mode"
 echo "$out_q" | grep -q "3 pings transmitted, 3 received" || fail "missing summary in quiet mode"
-if echo "$out_q" | grep -q "^reply from "; then
-    fail "quiet mode printed per-reply lines"
+if echo "$out_q" | grep -q "SEQ  TID"; then
+    fail "quiet mode printed per-round table output"
 fi
 pass "Quiet mode (-q)"
 
 # 4. Process-name resolution (unique match)
 out_name="$("$IPING" -c 3 -i 0.03 dummy_target)"
-echo "$out_name" | grep -q "reply from pid=$pid1 (dummy_target) iping_seq=3 time=" || fail "process-name resolution failed"
+echo "$out_name" | grep -qE "^[[:space:]]+3[[:space:]]+$pid1[[:space:]]+dummy_target[[:space:]]+OK" || fail "process-name resolution failed"
 pass "Process-name resolution (single match)"
 
 # 5. Multi-threaded (-a) pinging (piped aligned streaming layout + upgraded summary)
@@ -178,13 +179,28 @@ sgr_colors = re.findall(r"\x1b\[[1-9][0-9;]*m", raw2)
 assert not sgr_colors, f"NO_COLOR emitted SGR codes: {sgr_colors}"
 assert "more thread" in raw2, "expected height truncation notice at 10 rows"
 
-# --stream (-S) disables live TUI even on a PTY
+# --stream (-S) disables live TUI even on a PTY (both -a and single-thread)
 rc3, raw3 = run_pty(["-a", "-S", "-c", "2", "-i", "0.04", pid], 110, 20, remove_env=["NO_COLOR"])
 assert rc3 == 0, f"expected rc3=0, got {rc3}"
 assert "\x1b[?1049h" not in raw3, "--stream should not enter alt-screen"
 assert "[seq=1 " in raw3, "--stream should emit grouped round headers"
+
+# Single-thread live TUI on PTY
+rc4, raw4 = run_pty(["-c", "4", "-i", "0.04", pid], 110, 14, remove_env=["NO_COLOR"])
+assert rc4 == 0, f"expected rc4=0, got {rc4}"
+assert "\x1b[?1049h" in raw4 and "\x1b[?1049l" in raw4, "single-thread missing alt-screen enter/leave"
+assert "HISTORY" in raw4, "single-thread missing HISTORY sparkline column"
+assert "single-thread" in raw4, "single-thread missing footer indicator"
+after4 = raw4.split("\x1b[?1049l")[-1]
+assert "iping statistics" in after4, "single-thread missing post-exit summary"
+
+# Single-thread --stream (-S) on PTY
+rc5, raw5 = run_pty(["-S", "-c", "2", "-i", "0.04", pid], 110, 14, remove_env=["NO_COLOR"])
+assert rc5 == 0, f"expected rc5=0, got {rc5}"
+assert "\x1b[?1049h" not in raw5, "single-thread --stream should not enter alt-screen"
+assert "SEQ  TID" in raw5, "single-thread --stream missing aligned header"
 PY
-    pass "Multi-threaded (-a) live PTY TUI, sparkline, truncation, NO_COLOR, and --stream"
+    pass "Live PTY TUI, sparkline, truncation, NO_COLOR, and --stream (single & multi-thread)"
 fi
 
 # 6. Ambiguous process-name resolution (2 dummy_target instances -> exit 2 + list)
@@ -207,7 +223,7 @@ st_before="$(read_proc_state "$pid1")"
 
 out_stop="$("$IPING" -c 3 -i 0.04 "$pid1")"
 echo "$out_stop" | grep -q "3 pings transmitted, 3 received" || fail "SIGSTOP target did not reply"
-echo "$out_stop" | grep -q "\[stopped: SIGSTOP\]" || fail "SIGSTOP target missing [stopped: SIGSTOP] annotation"
+echo "$out_stop" | grep -q "STP:STOP" || fail "SIGSTOP target missing STP:STOP state label"
 
 sleep 0.05
 st_after="$(read_proc_state "$pid1")"
