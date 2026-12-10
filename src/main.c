@@ -48,7 +48,7 @@ static void print_usage(FILE *stream)
             "  -i, --interval <sec>  Wait <sec> seconds between rounds (default: 1.0)\n"
             "  -W, --timeout <sec>   Timeout per ping reply in seconds (default: 1.0)\n"
             "  -a, --all-threads     Ping every thread (TID) of the target process\n"
-            "  -S, --stream          Force scrolling output in -a mode (disable live table)\n"
+            "  -S, --stream          Force scrolling output (disable live table)\n"
             "  -q, --quiet           Quiet output; print only header and final summary\n"
             "  -h, --help            Show this help message and exit\n"
             "  -V, --version         Show version information and exit\n");
@@ -129,7 +129,7 @@ static void sleep_until_next_round(const struct timespec *round_start,
                     struct timespec t_now;
                     clock_gettime(CLOCK_MONOTONIC, &t_now);
                     last_round->elapsed_sec = timespec_diff_us(session_start, &t_now) / 1e6;
-                    ui_render_multithread_round(ui, last_round);
+                    ui_render_round(ui, last_round);
                 }
             }
             continue;
@@ -337,6 +337,7 @@ int main(int argc, char **argv)
 
             slots = calloc(1, sizeof(*slots));
             if (!slots) {
+                ui_tui_leave(&ui);
                 fprintf(stderr, "iping: out of memory\n");
                 break;
             }
@@ -365,50 +366,27 @@ int main(int argc, char **argv)
                 if (slot->rtt_us > round_max_us) {
                     round_max_us = slot->rtt_us;
                 }
-                if (all_threads) {
-                    struct tid_stats_entry *te =
-                        tid_stats_get_or_add(&tid_table, slot->tid, slot->name);
-                    if (te) {
-                        tid_stats_record_reply(te, seq, slot->rtt_us,
-                                               slot->group_stopped,
-                                               slot->signal_forwarded,
-                                               slot->stop_sig);
-                    }
-                } else if (!quiet) {
-                    char rtt_buf[32];
-                    char suffix[64] = "";
-                    format_rtt(slot->rtt_us, rtt_buf, sizeof(rtt_buf));
-                    if (slot->group_stopped) {
-                        char sig_buf[24];
-                        format_signal_name(slot->stop_sig, sig_buf, sizeof(sig_buf));
-                        snprintf(suffix, sizeof(suffix), " [stopped: %s]", sig_buf);
-                    } else if (slot->signal_forwarded) {
-                        char sig_buf[24];
-                        format_signal_name(slot->stop_sig, sig_buf, sizeof(sig_buf));
-                        snprintf(suffix, sizeof(suffix), " [forwarded: %s]", sig_buf);
-                    }
-
-                    printf("reply from pid=%d (%s) iping_seq=%llu time=%s%s\n",
-                           (int)target_pid, slot->name,
-                           (unsigned long long)seq, rtt_buf, suffix);
+                struct tid_stats_entry *te =
+                    tid_stats_get_or_add(&tid_table, slot->tid, slot->name);
+                if (te) {
+                    tid_stats_record_reply(te, seq, slot->rtt_us,
+                                           slot->group_stopped,
+                                           slot->signal_forwarded,
+                                           slot->stop_sig);
                 }
                 break;
             }
-            case PING_RES_TIMEOUT:
+            case PING_RES_TIMEOUT: {
                 rtt_stats_record_sent(&overall);
                 rtt_stats_record_timeout(&overall);
                 round_timeouts++;
-                if (all_threads) {
-                    struct tid_stats_entry *te =
-                        tid_stats_get_or_add(&tid_table, slot->tid, slot->name);
-                    if (te) {
-                        tid_stats_record_timeout(te, seq);
-                    }
-                } else if (!quiet) {
-                    printf("Request timeout for tid=%d iping_seq=%llu\n",
-                           (int)slot->tid, (unsigned long long)seq);
+                struct tid_stats_entry *te =
+                    tid_stats_get_or_add(&tid_table, slot->tid, slot->name);
+                if (te) {
+                    tid_stats_record_timeout(te, seq);
                 }
                 break;
+            }
             case PING_RES_EPERM:
                 ui_tui_leave(&ui);
                 fprintf(stderr,
@@ -426,27 +404,24 @@ int main(int argc, char **argv)
                         tid_stats_mark_exited(te, seq);
                     }
                 } else {
+                    ui_tui_leave(&ui);
                     fprintf(stderr, "iping: target pid=%d (%s) exited\n",
                             (int)target_pid, target_comm);
                     target_exited = true;
                 }
                 break;
-            case PING_RES_ERROR:
-                if (all_threads) {
-                    struct tid_stats_entry *te =
-                        tid_stats_get_or_add(&tid_table, slot->tid, slot->name);
-                    if (te) {
-                        tid_stats_record_error(te, seq, slot->err_no);
-                    }
-                    if (!ui.live_tui) {
-                        fprintf(stderr, "iping: ptrace error on tid=%d: %s\n",
-                                (int)slot->tid, strerror(slot->err_no));
-                    }
-                } else {
+            case PING_RES_ERROR: {
+                struct tid_stats_entry *te =
+                    tid_stats_get_or_add(&tid_table, slot->tid, slot->name);
+                if (te) {
+                    tid_stats_record_error(te, seq, slot->err_no);
+                }
+                if (!ui.live_tui) {
                     fprintf(stderr, "iping: ptrace error on tid=%d: %s\n",
                             (int)slot->tid, strerror(slot->err_no));
                 }
                 break;
+            }
             case PING_RES_SKIPPED:
             case PING_RES_PENDING:
                 break;
@@ -457,15 +432,18 @@ int main(int argc, char **argv)
             }
         }
 
-        if (all_threads && !fatal_perm_error && !target_exited) {
-            tid_stats_sweep_missing(&tid_table, seq);
+        if (!fatal_perm_error && !target_exited) {
+            if (all_threads) {
+                tid_stats_sweep_missing(&tid_table, seq);
+                if (exited_in_batch == n_slots && !proc_exists(target_pid)) {
+                    ui_tui_leave(&ui);
+                    fprintf(stderr, "iping: target pid=%d (%s) exited\n",
+                            (int)target_pid, target_comm);
+                    target_exited = true;
+                }
+            }
 
-            if (exited_in_batch == n_slots && !proc_exists(target_pid)) {
-                ui_tui_leave(&ui);
-                fprintf(stderr, "iping: target pid=%d (%s) exited\n",
-                        (int)target_pid, target_comm);
-                target_exited = true;
-            } else if (!quiet && !g_stop) {
+            if (!target_exited && !quiet && !g_stop) {
                 struct timespec t_now;
                 clock_gettime(CLOCK_MONOTONIC, &t_now);
                 last_round.target_pid = target_pid;
@@ -484,7 +462,7 @@ int main(int argc, char **argv)
                 if (ui.live_tui) {
                     ui_tui_enter(&ui);
                 }
-                ui_render_multithread_round(&ui, &last_round);
+                ui_render_round(&ui, &last_round);
             }
         }
 

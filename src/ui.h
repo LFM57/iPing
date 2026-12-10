@@ -11,10 +11,12 @@
 #define IPING_EXIT_LINGER_ROUNDS 3
 
 struct ui_ctx {
+    bool all_threads;
     bool live_tui;
     bool use_color;
     bool use_utf8;
     bool tui_active;
+    bool stream_header_printed;
     double interval_sec;
     double timeout_sec;
 };
@@ -55,8 +57,9 @@ void ui_tui_enter(struct ui_ctx *ui);
 void ui_tui_leave(struct ui_ctx *ui);
 
 /*
- * Render one multi-threaded monitoring round (either live ANSI redraw or aligned stream).
+ * Render one monitoring round (either live ANSI table or aligned streaming output)
+ * for both single-thread and multi-thread (-a) modes.
  */
-void ui_render_multithread_round(struct ui_ctx *ui, const struct ui_round_info *info);
+void ui_render_round(struct ui_ctx *ui, const struct ui_round_info *info);
 
 #endif /* IPING_UI_H */

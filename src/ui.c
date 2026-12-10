@@ -152,6 +152,7 @@ void ui_init(struct ui_ctx *ui,
              double timeout_sec)
 {
     memset(ui, 0, sizeof(*ui));
+    ui->all_threads = all_threads;
     ui->interval_sec = interval_sec;
     ui->timeout_sec = timeout_sec;
     ui->use_utf8 = detect_utf8_locale();
@@ -162,7 +163,7 @@ void ui_init(struct ui_ctx *ui,
     const char *no_color = getenv("NO_COLOR");
     bool color_blocked = (no_color != NULL && no_color[0] != '\0');
 
-    ui->live_tui = all_threads && !quiet && !force_stream && is_tty && !dumb_term;
+    ui->live_tui = !quiet && !force_stream && is_tty && !dumb_term;
     ui->use_color = is_tty && !dumb_term && !color_blocked;
 }
 
@@ -415,29 +416,46 @@ static void render_live_tui(struct ui_ctx *ui, const struct ui_round_info *info)
 
     snprintf(left_title, sizeof(left_title), "IPING %s (pid %d)",
              info->target_comm, (int)info->target_pid);
-    if (info->max_count > 0) {
-        snprintf(right_meta, sizeof(right_meta), "seq %llu/%llu%s%zu thread%s%s%s",
-                 (unsigned long long)info->seq,
-                 (unsigned long long)info->max_count,
-                 dot,
-                 alive_count, alive_count == 1 ? "" : "s",
-                 dot,
-                 elapsed_buf);
+    size_t utf8_dots = 0;
+    if (ui->all_threads) {
+        utf8_dots = 2;
+        if (info->max_count > 0) {
+            snprintf(right_meta, sizeof(right_meta), "seq %llu/%llu%s%zu thread%s%s%s",
+                     (unsigned long long)info->seq,
+                     (unsigned long long)info->max_count,
+                     dot,
+                     alive_count, alive_count == 1 ? "" : "s",
+                     dot,
+                     elapsed_buf);
+        } else {
+            snprintf(right_meta, sizeof(right_meta), "seq %llu%s%zu thread%s%s%s",
+                     (unsigned long long)info->seq,
+                     dot,
+                     alive_count, alive_count == 1 ? "" : "s",
+                     dot,
+                     elapsed_buf);
+        }
     } else {
-        snprintf(right_meta, sizeof(right_meta), "seq %llu%s%zu thread%s%s%s",
-                 (unsigned long long)info->seq,
-                 dot,
-                 alive_count, alive_count == 1 ? "" : "s",
-                 dot,
-                 elapsed_buf);
+        utf8_dots = 1;
+        if (info->max_count > 0) {
+            snprintf(right_meta, sizeof(right_meta), "seq %llu/%llu%s%s",
+                     (unsigned long long)info->seq,
+                     (unsigned long long)info->max_count,
+                     dot,
+                     elapsed_buf);
+        } else {
+            snprintf(right_meta, sizeof(right_meta), "seq %llu%s%s",
+                     (unsigned long long)info->seq,
+                     dot,
+                     elapsed_buf);
+        }
     }
 
-    /* Visual widths: note dot is 3 columns even if UTF-8 bytes are 4. */
+    /* Visual widths: each UTF-8 middle-dot adds 1 extra byte over 1 display column. */
     size_t left_vis = strlen(left_title);
     size_t right_vis = strlen(right_meta);
     if (ui->use_utf8) {
-        /* Two UTF-8 middle-dots each add 1 extra byte over 1 column. */
-        right_vis -= 2;
+        right_vis -= utf8_dots;
     }
 
     sb_append(&sb, sgr(ui, SGR_BOLD));
@@ -676,7 +694,19 @@ static void render_live_tui(struct ui_ctx *ui, const struct ui_round_info *info)
 
     char footer[256];
     size_t total_seen = tbl ? tbl->count : 0;
-    if (cols >= 78) {
+    if (!ui->all_threads) {
+        if (cols >= 72) {
+            snprintf(footer, sizeof(footer),
+                     "interval %.2fs  timeout %.2fs%ssingle-thread%sCtrl+C for summary",
+                     ui->interval_sec, ui->timeout_sec,
+                     vsep, vsep);
+        } else {
+            snprintf(footer, sizeof(footer),
+                     "i=%.2fs W=%.2fs%s1 thread%sCtrl+C",
+                     ui->interval_sec, ui->timeout_sec,
+                     vsep, vsep);
+        }
+    } else if (cols >= 78) {
         if (exited_vis_count > 0) {
             snprintf(footer, sizeof(footer),
                      "interval %.2fs  timeout %.2fs%s%zu active, %zu exited (%zu seen)%sCtrl+C for summary",
@@ -726,7 +756,115 @@ static void render_live_tui(struct ui_ctx *ui, const struct ui_round_info *info)
     free(vis);
 }
 
-static void render_stream_round(const struct ui_ctx *ui, const struct ui_round_info *info)
+static const char *state_sgr(const struct ui_ctx *ui, enum tid_last_state st)
+{
+    switch (st) {
+    case TID_STATE_OK:
+        return sgr(ui, SGR_GREEN);
+    case TID_STATE_STOPPED:
+    case TID_STATE_FORWARDED:
+        return sgr(ui, SGR_YELLOW);
+    case TID_STATE_TIMEOUT:
+    case TID_STATE_ERROR:
+        return sgr(ui, SGR_BOLD_RED);
+    case TID_STATE_EXITED:
+        return sgr(ui, SGR_DIM);
+    case TID_STATE_NEW:
+    default:
+        return "";
+    }
+}
+
+static void print_stream_entry_cols(const struct ui_ctx *ui,
+                                    const struct tid_stats_entry *e,
+                                    double ref_mean_us)
+{
+    bool dimmed = !e->alive;
+    char state_buf[16];
+    char last_buf[24] = "-";
+    char t_avg[24] = "-";
+    char t_max[24] = "-";
+    char t_mdev[24] = "-";
+    char loss_buf[16];
+
+    format_state_label(e, state_buf, sizeof(state_buf));
+    if (e->last_state == TID_STATE_OK ||
+        e->last_state == TID_STATE_STOPPED ||
+        e->last_state == TID_STATE_FORWARDED) {
+        format_rtt(e->last_rtt_us, last_buf, sizeof(last_buf));
+    }
+    if (e->stats.received > 0) {
+        format_rtt(e->stats.mean_us, t_avg, sizeof(t_avg));
+        format_rtt(e->stats.max_us, t_max, sizeof(t_max));
+        format_rtt(rtt_stats_mdev(&e->stats), t_mdev, sizeof(t_mdev));
+    }
+    double loss = rtt_stats_loss_pct(&e->stats);
+    snprintf(loss_buf, sizeof(loss_buf), "%.1f%%", loss);
+
+    if (dimmed) {
+        printf("%s%-7d %-15.15s %-9.9s %9s %9s %9s %9s %6s%s\n",
+               sgr(ui, SGR_DIM),
+               (int)e->tid,
+               e->name,
+               state_buf,
+               last_buf,
+               t_avg,
+               t_max,
+               t_mdev,
+               loss_buf,
+               sgr(ui, SGR_RESET));
+        return;
+    }
+
+    const char *st_col = state_sgr(ui, e->last_state);
+    const char *st_rst = st_col[0] != '\0' ? sgr(ui, SGR_RESET) : "";
+
+    const char *last_col = "";
+    if (e->last_state == TID_STATE_TIMEOUT) {
+        last_col = sgr(ui, SGR_RED);
+    } else if ((e->last_state == TID_STATE_OK ||
+                e->last_state == TID_STATE_STOPPED ||
+                e->last_state == TID_STATE_FORWARDED) &&
+               is_elevated_rtt(e->last_rtt_us, ref_mean_us)) {
+        last_col = sgr(ui, SGR_YELLOW);
+    }
+    const char *last_rst = last_col[0] != '\0' ? sgr(ui, SGR_RESET) : "";
+
+    const char *loss_col = loss > 0.0 ? sgr(ui, SGR_BOLD_RED) : "";
+    const char *loss_rst = loss_col[0] != '\0' ? sgr(ui, SGR_RESET) : "";
+
+    printf("%-7d %-15.15s %s%-9.9s%s %s%9s%s %9s %9s %9s %s%6s%s\n",
+           (int)e->tid,
+           e->name,
+           st_col, state_buf, st_rst,
+           last_col, last_buf, last_rst,
+           t_avg,
+           t_max,
+           t_mdev,
+           loss_col, loss_buf, loss_rst);
+}
+
+static void render_stream_single_round(struct ui_ctx *ui, const struct ui_round_info *info)
+{
+    const struct tid_stats_table *tbl = info->tid_table;
+    if (!tbl || tbl->count == 0) {
+        return;
+    }
+
+    if (!ui->stream_header_printed) {
+        printf("%s  %5s  %-7s %-15s %-9s %9s %9s %9s %9s %6s%s\n",
+               sgr(ui, SGR_DIM),
+               "SEQ", "TID", "NAME", "STATE", "LAST", "AVG", "MAX", "MDEV", "LOSS",
+               sgr(ui, SGR_RESET));
+        ui->stream_header_printed = true;
+    }
+
+    const struct tid_stats_entry *e = &tbl->entries[0];
+    printf("  %5llu  ", (unsigned long long)info->seq);
+    print_stream_entry_cols(ui, e, info->overall->mean_us);
+}
+
+static void render_stream_multithread_round(const struct ui_ctx *ui, const struct ui_round_info *info)
 {
     const struct tid_stats_table *tbl = info->tid_table;
     struct visible_row *vis = NULL;
@@ -775,44 +913,20 @@ static void render_stream_round(const struct ui_ctx *ui, const struct ui_round_i
            sgr(ui, SGR_RESET));
 
     for (size_t i = 0; i < vis_count; i++) {
-        const struct tid_stats_entry *e = vis[i].entry;
-        char state_buf[16];
-        char last_buf[24] = "-";
-        char t_avg[24] = "-";
-        char t_max[24] = "-";
-        char t_mdev[24] = "-";
-
-        format_state_label(e, state_buf, sizeof(state_buf));
-        if (e->last_state == TID_STATE_OK ||
-            e->last_state == TID_STATE_STOPPED ||
-            e->last_state == TID_STATE_FORWARDED) {
-            format_rtt(e->last_rtt_us, last_buf, sizeof(last_buf));
-        }
-        if (e->stats.received > 0) {
-            format_rtt(e->stats.mean_us, t_avg, sizeof(t_avg));
-            format_rtt(e->stats.max_us, t_max, sizeof(t_max));
-            format_rtt(rtt_stats_mdev(&e->stats), t_mdev, sizeof(t_mdev));
-        }
-
-        printf("  %-7d %-15.15s %-9.9s %9s %9s %9s %9s %5.1f%%\n",
-               (int)e->tid,
-               e->name,
-               state_buf,
-               last_buf,
-               t_avg,
-               t_max,
-               t_mdev,
-               rtt_stats_loss_pct(&e->stats));
+        printf("  ");
+        print_stream_entry_cols(ui, vis[i].entry, info->overall->mean_us);
     }
 
     free(vis);
 }
 
-void ui_render_multithread_round(struct ui_ctx *ui, const struct ui_round_info *info)
+void ui_render_round(struct ui_ctx *ui, const struct ui_round_info *info)
 {
     if (ui->live_tui) {
         render_live_tui(ui, info);
+    } else if (ui->all_threads) {
+        render_stream_multithread_round(ui, info);
     } else {
-        render_stream_round(ui, info);
+        render_stream_single_round(ui, info);
     }
 }

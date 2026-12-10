@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define IPING_SPARK_LEN 16
+#define IPING_SPARK_LEN 32
 
 enum tid_last_state {
     TID_STATE_NEW = 0,
